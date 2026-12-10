@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pwd
 import time
 from collections import deque
 from datetime import datetime
@@ -278,6 +279,9 @@ class Sampler:
         self.dns: list[str] = []
         self.desktop = False
         self.ticks = 0
+        self._users: dict[int, str] = {}
+        self._found: list | None = None
+        self.need_procs = True      # список процессов нужен не на всех вкладках
         # вкладка «Батарея»: подробный замер раз в секунду в отдельном потоке
         self.bd: dict | None = None
         self.bd_scanned = False
@@ -348,7 +352,9 @@ class Sampler:
         self.hist["dr"].append(self.disk_rate[0])
         self.hist["dw"].append(self.disk_rate[1])
 
-        self._sample_procs()
+        # список процессов — самое дорогое место: раз в 2 тика, а на вкладках без него — раз в 10
+        if (self.need_procs and self.ticks % 2 == 1) or self.ticks % 10 == 1:
+            self._sample_procs()
         self._sample_agents(now)
         if now - self.batt_at > 20:
             self._sample_battery()
@@ -368,13 +374,27 @@ class Sampler:
             self.pcache[pid] = p
         return p
 
+    def _user(self, uids) -> str:
+        """Имя владельца с кэшем по uid (pwd.getpwuid на каждый процесс каждый тик дорог)."""
+        if not uids:
+            return "?"
+        uid = uids.real
+        name = self._users.get(uid)
+        if name is None:
+            try:
+                name = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                name = str(uid)
+            self._users[uid] = name
+        return name
+
     def _sample_procs(self) -> None:
         me = os.getpid()
         rows = []
         alive = set()
         self.desktop = False
         for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info",
-                                      "num_threads", "username", "create_time", "status"]):
+                                      "num_threads", "uids", "create_time", "status"]):
             info = p.info
             pid = info["pid"]
             alive.add(pid)
@@ -391,7 +411,7 @@ class Sampler:
                 "cpu": cpu,
                 "rss": mi.rss if mi else 0,
                 "threads": info["num_threads"] or 0,
-                "user": (info["username"] or "?").split("\\")[-1],
+                "user": self._user(info["uids"]),
                 "age": time.time() - (info["create_time"] or time.time()),
                 "status": info["status"] or "",
                 "self": pid == me,
@@ -403,7 +423,10 @@ class Sampler:
 
     def _sample_agents(self, now: float) -> None:
         agents = []
-        for a in core.find_agents():
+        # поиск агентов обходит все процессы — обновляем раз в 3 тика, между ними берём прошлый список
+        if self._found is None or self.ticks % 3 == 1:
+            self._found = core.find_agents()
+        for a in self._found:
             pid, meta, prov = a["pid"], a["meta"], a.get("agent", "claude")
             p = self._proc(pid)
             if p is None:
@@ -696,8 +719,13 @@ class MxStat(App):
 
     def _battery_tick(self) -> None:
         """Замер батареи раз в секунду (на паузе история не пишется)."""
-        if not self.paused:
-            self.run_worker(self.s.scan_battery, thread=True, exclusive=False)
+        if self.paused:
+            return
+        self._bt = getattr(self, "_bt", 0) + 1
+        # на машине без батареи опрашивать раз в секунду незачем
+        if self.s.bd_scanned and self.s.bd is None and self._bt % 30:
+            return
+        self.run_worker(self.s.scan_battery, thread=True, exclusive=False)
 
     def _fit_battery_layout(self) -> None:
         """Уже 110 колонок карточки батареи встают в столбик."""
@@ -759,23 +787,40 @@ class MxStat(App):
         except Exception:
             return
         self.query_one("#topbar", Static).update(self._topbar())
-        self._draw_top_row()
-        self._draw_agents()
-        self._draw_tokens()
-        self._draw_net_card()
-        self._draw_disk_card()
-        self._draw_temps()
-        self._draw_hours()
-        self._draw_days()
-        self._draw_procs()
-        self._draw_system()
-        self._draw_net_tab()
-        self._draw_gpu()
+        self._draw_active()
+
+    def _active_tab(self) -> str:
         try:
-            self._draw_battery()
-        except Exception as e:             # набор ключей у чужих машин бывает неожиданным
-            self.query_one("#c-bat-now", Static).update(
-                Text(f"батарея: не удалось отрисовать ({type(e).__name__}: {e})", style=RED))
+            return self.query_one("#tabs", TabbedContent).active or "overview"
+        except Exception:
+            return "overview"
+
+    def _draw_active(self) -> None:
+        """Перерисовать только видимую вкладку: скрытые рисовать незачем (основная экономия CPU)."""
+        tab = self._active_tab()
+        self.s.need_procs = tab in ("overview", "procs", "system")
+        draw = {
+            "overview": (self._draw_top_row, self._draw_agents, self._draw_tokens, self._draw_gpu,
+                         self._draw_net_card, self._draw_disk_card, self._draw_temps),
+            "agents": (self._draw_agents, self._draw_hours, self._draw_days),
+            "procs": (self._draw_procs,),
+            "system": (self._draw_system,),
+            "net": (self._draw_net_tab,),
+            "gpu": (self._draw_gpu,),
+            "batt": (self._draw_battery,),
+        }.get(tab, ())
+        for fn in draw:
+            try:
+                fn()
+            except Exception as e:             # набор ключей у чужих машин бывает неожиданным
+                if fn == self._draw_battery:
+                    self.query_one("#c-bat-now", Static).update(
+                        Text(f"батарея: не удалось отрисовать ({type(e).__name__}: {e})", style=RED))
+
+    def on_tabbed_content_tab_activated(self, _event) -> None:
+        """При смене вкладки сразу нарисовать её, не дожидаясь следующего тика."""
+        if getattr(self.s, "ticks", 0):
+            self._draw_active()
 
     def _card_width(self, wid: str, fallback: int) -> int:
         """Ширина контента карточки: Widget.size уже без рамки и отступов."""
